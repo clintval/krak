@@ -13,9 +13,7 @@ An addicting set of Kraken-enhancing tools.
 Install with mamba, conda, or run directly with pixi:
 
 ```bash
-pixi exec \
-    -c conda-forge -c bioconda \
-    krak --help
+pixi exec -c conda-forge -c bioconda krak --help
 ```
 
 ## Introduction
