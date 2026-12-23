@@ -524,9 +524,9 @@ pub(crate) fn build_fasta_repo(
 /// an external reference (the common case from `samtools view -T ref.fa -C`).
 /// The reference must have a `.fai` index alongside it.
 ///
-/// Pass `None` for CRAM files with embedded references or when reading tags
-/// only (sequences will decode as N if the file requires an external reference
-/// and none is supplied).
+/// Pass `None` for CRAM files with embedded references or no reference; a slice
+/// that needs an external reference then fails to decode with
+/// [`std::io::ErrorKind::NotFound`].
 pub(crate) fn open_cram_reader(
     path: &std::path::Path,
     reference: Option<&std::path::Path>,
@@ -540,10 +540,7 @@ pub(crate) fn open_cram_reader(
         .with_context(|| format!("failed to open CRAM: {}", path.display()))
 }
 
-/// Bail with a clear error when a CRAM header declares reference sequences
-/// but the caller did not provide `--cram-reference`. Without this, noodles
-/// panics deep inside its slice decoder with "invalid slice reference
-/// sequence name".
+/// Fail before any output exists, since writing mapped CRAM records needs a reference.
 pub(crate) fn require_cram_reference_if_mapped(
     header: &noodles::sam::Header,
     reference: Option<&std::path::Path>,
@@ -552,7 +549,7 @@ pub(crate) fn require_cram_reference_if_mapped(
         anyhow::bail!(
             "CRAM input has reference sequences in its header; \
              pass --cram-reference <path/to/ref.fa> (with a .fai index) \
-             to decode reference-compressed records"
+             to read and write reference-compressed records"
         );
     }
     Ok(())

@@ -106,8 +106,8 @@ struct PrepCmd {
     output: PathBuf,
 
     /// Reference FASTA for CRAM decompression (requires a `.fai` index alongside
-    /// it). Not needed for CRAM files with embedded references or for
-    /// FASTX/SAM/BAM input.
+    /// it). Not needed for CRAM files with embedded references or no reference,
+    /// or for FASTX/SAM/BAM input.
     #[arg(long)]
     cram_reference: Option<PathBuf>,
 }
@@ -154,9 +154,9 @@ struct AnnotateCmd {
     #[arg(long)]
     unordered: bool,
 
-    /// Reference FASTA for CRAM decompression (requires a `.fai` index alongside
-    /// it). Not needed for CRAM files with embedded references or for SAM/BAM
-    /// input.
+    /// Reference FASTA for CRAM input and output (requires a `.fai` index
+    /// alongside it). Needed whenever the CRAM header has reference sequences,
+    /// even if the input embeds them. Not needed for SAM/BAM input.
     #[arg(long)]
     cram_reference: Option<PathBuf>,
 
@@ -279,9 +279,10 @@ struct FilterCmd {
     #[arg(short = 'u', long)]
     include_unclassified: bool,
 
-    /// Reference FASTA for CRAM decompression (requires a `.fai` index alongside
-    /// it). Not needed for CRAM files with embedded references, SAM/BAM input,
-    /// or FASTA/FASTQ input.
+    /// Reference FASTA for CRAM input and output (requires a `.fai` index
+    /// alongside it). Needed whenever the CRAM header has reference sequences,
+    /// even if the input embeds them. Not needed for SAM/BAM or FASTA/FASTQ
+    /// input.
     #[arg(long)]
     cram_reference: Option<PathBuf>,
 
