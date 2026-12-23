@@ -578,6 +578,24 @@ pub(crate) fn open_cram_writer(
         .build_from_writer(std::io::BufWriter::new(file)))
 }
 
+/// Write the pending records and the end-of-file container, then flush and close the output.
+pub(crate) fn finish_cram_writer<W: std::io::Write>(
+    mut writer: noodles::cram::io::Writer<W>,
+    header: &noodles::sam::Header,
+) -> std::io::Result<()> {
+    writer.try_finish(header)?;
+    writer.get_mut().flush()
+}
+
+/// Whether a CRAM ends with the end-of-file container that `samtools quickcheck` looks for.
+#[cfg(test)]
+pub(crate) fn has_cram_eof(path: &std::path::Path) -> bool {
+    std::fs::read(path).unwrap().ends_with(
+        b"\x0f\0\0\0\xff\xff\xff\xff\x0f\xe0EOF\0\0\0\0\x01\0\x05\xbd\xd9O\0\
+          \x01\0\x06\x06\x01\0\x01\0\x01\0\xee\x63\x01\x4b",
+    )
+}
+
 #[cfg(test)]
 pub(crate) fn write_minimal_taxonomy_dmp(db_path: &std::path::Path) {
     let tax_dir = db_path.join("taxonomy");

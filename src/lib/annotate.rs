@@ -278,7 +278,7 @@ fn annotate_cram_from_reader<R: std::io::Read>(
         "CRAM",
         output,
         Some(AlignmentFormat::Cram),
-        |mut w, header| w.try_finish(header).context("failed to finish CRAM writer"),
+        |w, header| crate::finish_cram_writer(w, header).context("failed to finish CRAM writer"),
     )
 }
 
@@ -375,11 +375,18 @@ where
     I: Iterator<Item = std::io::Result<noodles::sam::alignment::record_buf::RecordBuf>>,
     F: FnOnce(W, &noodles::sam::Header) -> Result<()>,
 {
-    // Finalize the writer unconditionally, even if the record loop errored: a
-    // threaded BGZF (BAM) writer dropped without an explicit finish panics in
-    // gzp's Drop, masking the real error. `finish_after` keeps the loop error.
     let body = annotate_records(records, &mut writer, header, source, fmt);
-    let (annotated, total, missing) = crate::finish_after(body, || finalize(writer, header))?;
+    let (annotated, total, missing) = if matches!(output_format, Some(AlignmentFormat::Cram)) {
+        // Finalize only on success, so that a partial CRAM has no end-of-file container.
+        let counts = body?;
+        finalize(writer, header)?;
+        counts
+    } else {
+        // Finalize the writer unconditionally, even if the record loop errored: a
+        // threaded BGZF (BAM) writer dropped without an explicit finish panics in
+        // gzp's Drop, masking the real error. `finish_after` keeps the loop error.
+        crate::finish_after(body, || finalize(writer, header))?
+    };
     info!("Annotated {annotated} / {total} records ({missing} records had no name).");
     if let Some(fmt) = output_format {
         crate::maybe_index_alignment_output(output, header, fmt)?;
@@ -1325,6 +1332,48 @@ mod tests {
         })
         .unwrap_err();
         assert!(format!("{err:#}").contains("not present in the assignments"));
+    }
+
+    #[test]
+    fn test_run_annotate_error_leaves_cram_without_eof() {
+        use noodles::sam;
+        use noodles::sam::alignment::io::Write as _;
+        use noodles::sam::alignment::record_buf::{QualityScores, Sequence};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let input = dir.path().join("in.cram");
+        let header = sam::Header::default();
+        let mut writer = crate::open_cram_writer(&input, None).unwrap();
+        writer.write_header(&header).unwrap();
+        for name in ["r1", "r2"] {
+            let mut record = RecordBuf::default();
+            *record.name_mut() = Some(name.into());
+            *record.sequence_mut() = Sequence::from(b"ACGT".to_vec());
+            *record.quality_scores_mut() = QualityScores::from(vec![30; 4]);
+            writer.write_alignment_record(&header, &record).unwrap();
+        }
+        writer.try_finish(&header).unwrap();
+        drop(writer);
+        assert!(crate::has_cram_eof(&input));
+
+        let assignments = dir.path().join("assignments.txt");
+        std::fs::write(&assignments, "C\tr1\t9606\t4\t9606:1\n").unwrap();
+        let output = dir.path().join("out.cram");
+        let err = run_annotate(AnnotateArgs {
+            input,
+            assignments,
+            output: output.clone(),
+            kraken_report: None,
+            kraken_db: None,
+            unordered: true,
+            cram_reference: None,
+            threads: 1,
+            compression_level: 5,
+        })
+        .unwrap_err();
+
+        assert!(format!("{err:#}").contains("not present in the assignments"));
+        assert!(!crate::has_cram_eof(&output));
     }
 
     /// Pseudo-path branch: construct a `/dev/fd/N` reference to a real

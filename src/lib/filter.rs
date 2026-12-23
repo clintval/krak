@@ -1266,10 +1266,8 @@ fn filter_cram_with_reader<R: std::io::Read>(
         })
         .transpose()?;
 
-    // Finish the writers unconditionally (this path always did), but route it
-    // through `finish_after` so the loop's error takes precedence over a
-    // finalize error, consistent with the BAM/SAM paths.
-    let body = dispatch_filter_records(
+    // Finish only on success, so that a partial CRAM has no end-of-file container.
+    let metrics = dispatch_filter_records(
         args,
         &params,
         &header,
@@ -1277,17 +1275,11 @@ fn filter_cram_with_reader<R: std::io::Read>(
         &mut writer,
         &mut reject_writer,
         "samtools sort -n -T ref.fa input.cram",
-    );
-    let metrics = crate::finish_after(body, || {
-        writer
-            .try_finish(&header)
-            .context("failed to finish CRAM writer")?;
-        if let Some(rw) = reject_writer.as_mut() {
-            rw.try_finish(&header)
-                .context("failed to finish CRAM rejects writer")?;
-        }
-        Ok(())
-    })?;
+    )?;
+    crate::finish_cram_writer(writer, &header).context("failed to finish CRAM writer")?;
+    if let Some(rw) = reject_writer {
+        crate::finish_cram_writer(rw, &header).context("failed to finish CRAM rejects writer")?;
+    }
     crate::maybe_index_alignment_output(&args.output, &header, AlignmentFormat::Cram)?;
     if let Some(rejects_path) = args.rejects.as_deref() {
         crate::maybe_index_alignment_output(rejects_path, &header, AlignmentFormat::Cram)?;
@@ -3305,6 +3297,95 @@ mod tests {
         assert_eq!(records.len(), 1);
         let name = records[0].name().unwrap();
         assert_eq!(name.as_ref() as &[u8], b"r1");
+    }
+
+    #[test]
+    fn test_filter_error_leaves_cram_without_eof() {
+        use noodles::sam;
+        use noodles::sam::alignment::io::Write as _;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let input = dir.path().join("input.cram");
+        let header: sam::Header = "@HD\tVN:1.6\tGO:query\n".parse().unwrap();
+        let mut writer = crate::open_cram_writer(&input, None).unwrap();
+        writer.write_header(&header).unwrap();
+        for (name, taxon_id) in [("r1", 9606), ("r2", 1234), ("r3", 9606)] {
+            let mut record = make_ti_record(name, taxon_id);
+            if name == "r3" {
+                *record.name_mut() = Some(b"r\xff".into());
+            }
+            writer.write_alignment_record(&header, &record).unwrap();
+        }
+        writer.try_finish(&header).unwrap();
+        drop(writer);
+        assert!(crate::has_cram_eof(&input));
+
+        let output = dir.path().join("output.cram");
+        let rejects = dir.path().join("rejects.cram");
+        let err = run_filter(FilterArgs {
+            input,
+            output: output.clone(),
+            rejects: Some(rejects.clone()),
+            taxon_ids: [9606u32].into_iter().collect(),
+            ..FilterArgs::default_for_test()
+        })
+        .unwrap_err();
+
+        assert_eq!(err.to_string(), "non-UTF-8 record name");
+        assert!(!crate::has_cram_eof(&output));
+        assert!(!crate::has_cram_eof(&rejects));
+    }
+
+    #[test]
+    fn test_filter_indexes_coordinate_sorted_cram() {
+        use noodles::core::Position;
+        use noodles::sam;
+        use noodles::sam::alignment::io::Write as _;
+        use noodles::sam::alignment::record::cigar::{op::Kind, Op};
+        use noodles::sam::alignment::record::Flags;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let reference = dir.path().join("ref.fa");
+        std::fs::write(&reference, b">chr1\nACGTACGT\n").unwrap();
+        std::fs::write(dir.path().join("ref.fa.fai"), b"chr1\t8\t6\t8\t9\n").unwrap();
+
+        let input = dir.path().join("input.cram");
+        let header: sam::Header = "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr1\tLN:8\n"
+            .parse()
+            .unwrap();
+        let mut writer = crate::open_cram_writer(&input, Some(&reference)).unwrap();
+        writer.write_header(&header).unwrap();
+        for (name, taxon_id, start) in [("r1", 9606, 1), ("r2", 1234, 5)] {
+            let mut record = make_ti_record(name, taxon_id);
+            *record.flags_mut() = Flags::empty();
+            *record.reference_sequence_id_mut() = Some(0);
+            *record.alignment_start_mut() = Position::new(start);
+            *record.cigar_mut() = [Op::new(Kind::Match, 4)].into_iter().collect();
+            writer.write_alignment_record(&header, &record).unwrap();
+        }
+        writer.try_finish(&header).unwrap();
+        drop(writer);
+
+        let output = dir.path().join("output.cram");
+        let rejects = dir.path().join("rejects.cram");
+        run_filter(FilterArgs {
+            input,
+            output: output.clone(),
+            rejects: Some(rejects.clone()),
+            taxon_ids: [9606u32].into_iter().collect(),
+            per_record: true,
+            cram_reference: Some(reference),
+            ..FilterArgs::default_for_test()
+        })
+        .unwrap();
+
+        for (path, start) in [(output, 1), (rejects, 5)] {
+            let index = noodles::cram::crai::fs::read(path.with_extension("cram.crai")).unwrap();
+            assert_eq!(index.len(), 1);
+            assert_eq!(index[0].reference_sequence_id(), Some(0));
+            assert_eq!(index[0].alignment_start(), Position::new(start));
+            assert_eq!(index[0].alignment_span(), 4);
+        }
     }
 
     #[test]
