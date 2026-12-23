@@ -325,8 +325,9 @@ struct N2RefCmd {
     #[arg(index = 1, value_name = "INPUT")]
     input_positional: Option<PathBuf>,
 
-    /// Output SAM/BAM/CRAM file. Accepted positionally (second argument) or
-    /// as -o. Use `-` or omit for stdout.
+    /// Output SAM/BAM/CRAM file. The format is that of the file extension, or
+    /// that of the input if there is no such extension. Accepted positionally
+    /// (second argument) or as -o. Use `-` or omit for stdout.
     #[arg(index = 2, value_name = "OUTPUT")]
     output_positional: Option<PathBuf>,
 
