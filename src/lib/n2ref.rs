@@ -15,7 +15,7 @@ use crate::AlignmentFormat;
 pub struct N2RefArgs {
     /// Input SAM/BAM/CRAM file.
     pub input: std::path::PathBuf,
-    /// Output SAM/BAM/CRAM file.
+    /// Output SAM/BAM/CRAM file, in the format of its extension or else that of the input.
     pub output: std::path::PathBuf,
     /// Reference FASTA file (must have a `.fai` index alongside it).
     pub reference: std::path::PathBuf,
@@ -42,15 +42,8 @@ type RefReader = noodles::fasta::io::IndexedReader<noodles::fasta::io::BufReader
 pub fn run_n2ref(args: N2RefArgs) -> Result<()> {
     let mut ref_reader = open_ref_reader(&args.reference)?;
 
-    let ext = args
-        .input
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.to_ascii_lowercase());
-    let unambiguous = matches!(ext.as_deref(), Some("sam") | Some("bam") | Some("cram"));
-
-    if unambiguous {
-        return match AlignmentFormat::from_path(&args.input) {
+    if let Some(format) = format_from_extension(&args.input) {
+        return match format {
             AlignmentFormat::Bam => {
                 let reader = crate::open_bam_reader(&args.input)?;
                 n2ref_bam_with_reader(&args, reader, &mut ref_reader)
@@ -111,15 +104,69 @@ pub fn run_n2ref(args: N2RefArgs) -> Result<()> {
     }
 }
 
+/// Alignment format of a `.sam`, `.bam` or `.cram` extension (case-insensitive).
+fn format_from_extension(path: &Path) -> Option<AlignmentFormat> {
+    match path.extension()?.to_ascii_lowercase().to_str()? {
+        "sam" => Some(AlignmentFormat::Sam),
+        "bam" => Some(AlignmentFormat::Bam),
+        "cram" => Some(AlignmentFormat::Cram),
+        _ => None,
+    }
+}
+
 fn n2ref_bam_with_reader<R: std::io::Read>(
     args: &N2RefArgs,
     mut reader: noodles::bam::io::Reader<R>,
     ref_reader: &mut RefReader,
 ) -> Result<()> {
+    let header = reader.read_header().context("failed to read BAM header")?;
+    let records = reader.record_bufs(&header);
+    write_output(args, AlignmentFormat::Bam, &header, records, ref_reader)
+}
+
+fn n2ref_sam_with_reader<R: std::io::BufRead>(
+    args: &N2RefArgs,
+    mut reader: noodles::sam::io::Reader<R>,
+    ref_reader: &mut RefReader,
+) -> Result<()> {
+    let header = reader.read_header().context("failed to read SAM header")?;
+    let records = reader.record_bufs(&header);
+    write_output(args, AlignmentFormat::Sam, &header, records, ref_reader)
+}
+
+fn n2ref_cram_with_reader<R: std::io::Read>(
+    args: &N2RefArgs,
+    mut reader: noodles::cram::io::Reader<R>,
+    ref_reader: &mut RefReader,
+) -> Result<()> {
+    let header = reader.read_header().context("failed to read CRAM header")?;
+    let records = reader.records(&header);
+    write_output(args, AlignmentFormat::Cram, &header, records, ref_reader)
+}
+
+/// Write in the format of the output extension, or in `input_format` if it has none.
+fn write_output(
+    args: &N2RefArgs,
+    input_format: AlignmentFormat,
+    header: &noodles::sam::Header,
+    records: impl Iterator<Item = std::io::Result<noodles::sam::alignment::RecordBuf>>,
+    ref_reader: &mut RefReader,
+) -> Result<()> {
+    match format_from_extension(&args.output).unwrap_or(input_format) {
+        AlignmentFormat::Bam => write_bam(args, header, records, ref_reader),
+        AlignmentFormat::Sam => write_sam(args, header, records, ref_reader),
+        AlignmentFormat::Cram => write_cram(args, header, records, ref_reader),
+    }
+}
+
+fn write_bam(
+    args: &N2RefArgs,
+    header: &noodles::sam::Header,
+    records: impl Iterator<Item = std::io::Result<noodles::sam::alignment::RecordBuf>>,
+    ref_reader: &mut RefReader,
+) -> Result<()> {
     use gzp::ZWriter as _;
     use noodles::bam;
-
-    let header = reader.read_header().context("failed to read BAM header")?;
 
     let file = std::fs::File::create(&args.output)
         .with_context(|| format!("failed to create output BAM: {}", args.output.display()))?;
@@ -130,19 +177,13 @@ fn n2ref_bam_with_reader<R: std::io::Read>(
         .from_writer(file);
     let mut writer = bam::io::Writer::from(parz);
     writer
-        .write_header(&header)
+        .write_header(header)
         .context("failed to write BAM header")?;
 
     // Finalize the BGZF stream unconditionally, even if the loop errored: a
     // threaded gzp writer dropped without an explicit finish panics in its Drop
     // and masks the real error. `finish_after` preserves the loop's error.
-    let body = process_records(
-        reader.record_bufs(&header),
-        &header,
-        &mut writer,
-        ref_reader,
-        args.qual,
-    );
+    let body = process_records(records, header, &mut writer, ref_reader, args.qual);
     crate::finish_after(body, || {
         writer
             .into_inner()
@@ -153,32 +194,25 @@ fn n2ref_bam_with_reader<R: std::io::Read>(
     Ok(())
 }
 
-fn n2ref_sam_with_reader<R: std::io::BufRead>(
+fn write_sam(
     args: &N2RefArgs,
-    mut reader: noodles::sam::io::Reader<R>,
+    header: &noodles::sam::Header,
+    records: impl Iterator<Item = std::io::Result<noodles::sam::alignment::RecordBuf>>,
     ref_reader: &mut RefReader,
 ) -> Result<()> {
     use noodles::sam;
-
-    let header = reader.read_header().context("failed to read SAM header")?;
 
     let out_file = std::fs::File::create(&args.output)
         .with_context(|| format!("failed to create output SAM: {}", args.output.display()))?;
     let mut writer = sam::io::Writer::new(std::io::BufWriter::new(out_file));
     writer
-        .write_header(&header)
+        .write_header(header)
         .context("failed to write SAM header")?;
 
     // Flush unconditionally, even if the loop errored, so a partial SAM is
     // flushed (and a flush error surfaces) rather than left in the unflushed
     // buffer. The loop's error takes precedence.
-    let body = process_records(
-        reader.record_bufs(&header),
-        &header,
-        &mut writer,
-        ref_reader,
-        args.qual,
-    );
+    let body = process_records(records, header, &mut writer, ref_reader, args.qual);
     crate::finish_after(body, || {
         use std::io::Write as _;
         writer
@@ -189,31 +223,24 @@ fn n2ref_sam_with_reader<R: std::io::BufRead>(
     Ok(())
 }
 
-fn n2ref_cram_with_reader<R: std::io::Read>(
+fn write_cram(
     args: &N2RefArgs,
-    mut reader: noodles::cram::io::Reader<R>,
+    header: &noodles::sam::Header,
+    records: impl Iterator<Item = std::io::Result<noodles::sam::alignment::RecordBuf>>,
     ref_reader: &mut RefReader,
 ) -> Result<()> {
-    let header = reader.read_header().context("failed to read CRAM header")?;
-
     let mut writer = crate::open_cram_writer(&args.output, Some(&args.reference))?;
     writer
-        .write_header(&header)
+        .write_header(header)
         .context("failed to write CRAM header")?;
 
     // Finish the CRAM writer unconditionally, even if the loop errored, so a
     // partial CRAM still gets its EOF container (and a finish error surfaces).
     // The loop's error takes precedence.
-    let body = process_records(
-        reader.records(&header),
-        &header,
-        &mut writer,
-        ref_reader,
-        args.qual,
-    );
+    let body = process_records(records, header, &mut writer, ref_reader, args.qual);
     crate::finish_after(body, || {
         writer
-            .try_finish(&header)
+            .try_finish(header)
             .context("failed to finish CRAM writer")
     })?;
     Ok(())
@@ -892,6 +919,52 @@ mod tests {
         // Output must be a valid CRAM that can be reopened.
         let mut reader = crate::open_cram_reader(&out_path, None).unwrap();
         reader.read_header().unwrap();
+    }
+
+    #[test]
+    fn test_run_n2ref_output_follows_its_extension_else_the_input() {
+        use crate::SniffedFormat::{Bam, Cram, Sam};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let reference = write_ref_fa(dir.path());
+        let sam = dir.path().join("in.sam");
+        std::fs::write(
+            &sam,
+            "@HD\tVN:1.6\n@SQ\tSN:chr1\tLN:4\nr1\t0\tchr1\t1\t60\t4M\t*\t0\t0\tANGT\tIIII\n",
+        )
+        .unwrap();
+        let run = |input: &str, output: &str| {
+            let output = dir.path().join(output);
+            run_n2ref(N2RefArgs {
+                input: dir.path().join(input),
+                output: output.clone(),
+                reference: reference.clone(),
+                qual: None,
+                threads: 1,
+                compression_level: 5,
+            })
+            .unwrap();
+            output
+        };
+
+        run("in.sam", "in.bam");
+        run("in.sam", "in.cram");
+        for (input, input_format) in [("in.sam", Sam), ("in.bam", Bam), ("in.cram", Cram)] {
+            for (output, expected) in [
+                ("out.sam", Sam),
+                ("out.bam", Bam),
+                ("out.CRAM", Cram),
+                ("out.txt", input_format),
+                ("out", input_format),
+            ] {
+                let path = run(input, output);
+                let (format, _, _) = crate::sniff_input(&path).unwrap();
+                assert_eq!(format, expected, "{input} to {output}");
+
+                let body = std::fs::read_to_string(run(output, "back.sam")).unwrap();
+                assert!(body.contains("\tACGT\t"), "{input} to {output}: {body}");
+            }
+        }
     }
 
     #[test]
