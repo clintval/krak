@@ -1266,10 +1266,8 @@ fn filter_cram_with_reader<R: std::io::Read>(
         })
         .transpose()?;
 
-    // Finish the writers unconditionally (this path always did), but route it
-    // through `finish_after` so the loop's error takes precedence over a
-    // finalize error, consistent with the BAM/SAM paths.
-    let body = dispatch_filter_records(
+    // Finish only on success, so that a partial CRAM has no end-of-file container.
+    let metrics = dispatch_filter_records(
         args,
         &params,
         &header,
@@ -1277,15 +1275,11 @@ fn filter_cram_with_reader<R: std::io::Read>(
         &mut writer,
         &mut reject_writer,
         "samtools sort -n -T ref.fa input.cram",
-    );
-    let metrics = crate::finish_after(body, || {
-        crate::finish_cram_writer(writer, &header).context("failed to finish CRAM writer")?;
-        if let Some(rw) = reject_writer {
-            crate::finish_cram_writer(rw, &header)
-                .context("failed to finish CRAM rejects writer")?;
-        }
-        Ok(())
-    })?;
+    )?;
+    crate::finish_cram_writer(writer, &header).context("failed to finish CRAM writer")?;
+    if let Some(rw) = reject_writer {
+        crate::finish_cram_writer(rw, &header).context("failed to finish CRAM rejects writer")?;
+    }
     crate::maybe_index_alignment_output(&args.output, &header, AlignmentFormat::Cram)?;
     if let Some(rejects_path) = args.rejects.as_deref() {
         crate::maybe_index_alignment_output(rejects_path, &header, AlignmentFormat::Cram)?;
@@ -3303,6 +3297,43 @@ mod tests {
         assert_eq!(records.len(), 1);
         let name = records[0].name().unwrap();
         assert_eq!(name.as_ref() as &[u8], b"r1");
+    }
+
+    #[test]
+    fn test_filter_error_leaves_cram_without_eof() {
+        use noodles::sam;
+        use noodles::sam::alignment::io::Write as _;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let input = dir.path().join("input.cram");
+        let header: sam::Header = "@HD\tVN:1.6\tGO:query\n".parse().unwrap();
+        let mut writer = crate::open_cram_writer(&input, None).unwrap();
+        writer.write_header(&header).unwrap();
+        for (name, taxon_id) in [("r1", 9606), ("r2", 1234), ("r3", 9606)] {
+            let mut record = make_ti_record(name, taxon_id);
+            if name == "r3" {
+                *record.name_mut() = Some(b"r\xff".into());
+            }
+            writer.write_alignment_record(&header, &record).unwrap();
+        }
+        writer.try_finish(&header).unwrap();
+        drop(writer);
+        assert!(crate::has_cram_eof(&input));
+
+        let output = dir.path().join("output.cram");
+        let rejects = dir.path().join("rejects.cram");
+        let err = run_filter(FilterArgs {
+            input,
+            output: output.clone(),
+            rejects: Some(rejects.clone()),
+            taxon_ids: [9606u32].into_iter().collect(),
+            ..FilterArgs::default_for_test()
+        })
+        .unwrap_err();
+
+        assert_eq!(err.to_string(), "non-UTF-8 record name");
+        assert!(!crate::has_cram_eof(&output));
+        assert!(!crate::has_cram_eof(&rejects));
     }
 
     #[test]

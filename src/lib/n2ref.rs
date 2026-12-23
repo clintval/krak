@@ -234,14 +234,9 @@ fn write_cram(
         .write_header(header)
         .context("failed to write CRAM header")?;
 
-    // Finish the CRAM writer unconditionally, even if the loop errored, so a
-    // partial CRAM still gets its EOF container (and a finish error surfaces).
-    // The loop's error takes precedence.
-    let body = process_records(records, header, &mut writer, ref_reader, args.qual);
-    crate::finish_after(body, || {
-        crate::finish_cram_writer(writer, header).context("failed to finish CRAM writer")
-    })?;
-    Ok(())
+    // Finish only on success, so that a partial CRAM has no end-of-file container.
+    process_records(records, header, &mut writer, ref_reader, args.qual)?;
+    crate::finish_cram_writer(writer, header).context("failed to finish CRAM writer")
 }
 
 /// Open an indexed FASTA reader for fast random access to the reference.
@@ -917,6 +912,35 @@ mod tests {
         // Output must be a valid CRAM that can be reopened.
         let mut reader = crate::open_cram_reader(&out_path, None).unwrap();
         reader.read_header().unwrap();
+    }
+
+    #[test]
+    fn test_run_n2ref_error_leaves_cram_without_eof() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let input = dir.path().join("in.sam");
+        let output = dir.path().join("out.cram");
+        let reference = write_ref_fa(dir.path());
+        let mut sam = String::from(
+            "@HD\tVN:1.6\n@SQ\tSN:chr1\tLN:4\nr1\t0\tchr1\t1\t60\t4M\t*\t0\t0\tANGT\tIIII\n",
+        );
+        let run = |sam: &str| {
+            std::fs::write(&input, sam).unwrap();
+            run_n2ref(N2RefArgs {
+                input: input.clone(),
+                output: output.clone(),
+                reference: reference.clone(),
+                qual: None,
+                threads: 1,
+                compression_level: 5,
+            })
+        };
+
+        run(&sam).unwrap();
+        assert!(crate::has_cram_eof(&output));
+
+        sam.push_str("r2\tnot-a-flag\n");
+        assert_eq!(run(&sam).unwrap_err().to_string(), "failed to read record");
+        assert!(!crate::has_cram_eof(&output));
     }
 
     #[test]
