@@ -1242,10 +1242,6 @@ mod tests {
         }
     }
 
-    /// Regression: a mapped CRAM (with `@SQ` in its header) without
-    /// `--cram-reference` used to panic inside noodles' decoder ("invalid
-    /// slice reference sequence name") when annotate began iterating
-    /// records. The fix bails with a clear error after reading the header.
     #[test]
     fn test_run_annotate_mapped_cram_without_reference_errors_cleanly() {
         use noodles::sam;

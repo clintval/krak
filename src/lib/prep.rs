@@ -171,7 +171,7 @@ fn iter_fasta_auto_from_reader<R: std::io::BufRead + 'static>(
     ) -> anyhow::Result<Option<(String, Vec<u8>)>> {
         let mut def = String::new();
         let mut seq = Vec::new();
-        match reader.read_definition(&mut def)? {
+        match reader.get_mut().read_line(&mut def)? {
             0 => Ok(None),
             _ => {
                 reader.read_sequence(&mut seq)?;
@@ -573,7 +573,7 @@ where
         seq1.clear();
         def2.clear();
         seq2.clear();
-        let n1 = match r1.read_definition(&mut def1) {
+        let n1 = match r1.get_mut().read_line(&mut def1) {
             Ok(n) => n,
             Err(e) => return Some(Err(e.into())),
         };
@@ -582,7 +582,7 @@ where
                 return Some(Err(e.into()));
             }
         }
-        let n2 = match r2.read_definition(&mut def2) {
+        let n2 = match r2.get_mut().read_line(&mut def2) {
             Ok(n) => n,
             Err(e) => return Some(Err(e.into())),
         };
@@ -921,7 +921,7 @@ where
 /// Reads the header, detects query-grouped ordering from `@HD`, and dispatches
 /// to the query-grouped iterator unless `--per-record` is set, otherwise to
 /// the single-end iterator. CRAM is handled in-place so that
-/// `reader.records(&header)` never needs to escape its stack frame as a
+/// `cram_records` never needs to escape its stack frame as a
 /// boxed iterator.
 fn write_sam_prep(args: &PrepArgs, output: impl Write) -> Result<()> {
     use crate::AlignmentFormat;
@@ -954,13 +954,12 @@ fn write_sam_prep(args: &PrepArgs, output: impl Write) -> Result<()> {
                     args.input.display()
                 )
             })?;
-            crate::require_cram_reference_if_mapped(&header, args.cram_reference.as_deref())?;
             let query_grouped = crate::is_query_grouped(&header);
-            // `reader.records(&header)` borrows both `reader` and `header` with tied
+            // `cram_records` borrows both `reader` and `header` with tied
             // lifetimes. Using it in-place (no boxing) is fine because neither borrow
             // escapes this match arm's stack frame.
             dispatch_alignment(
-                reader.records(&header),
+                cram_records(&mut reader, &header),
                 query_grouped,
                 args.per_record,
                 output,
@@ -988,6 +987,25 @@ fn write_sam_prep(args: &PrepArgs, output: impl Write) -> Result<()> {
             dispatch_alignment(record_iter, query_grouped, args.per_record, output)
         }
     }
+}
+
+/// Iterate CRAM records and mention `--cram-reference` when a reference sequence is missing.
+fn cram_records<'r, R: std::io::Read>(
+    reader: &'r mut noodles::cram::io::Reader<R>,
+    header: &'r noodles::sam::Header,
+) -> impl Iterator<Item = std::io::Result<noodles::sam::alignment::RecordBuf>> + 'r {
+    reader.records(header).map(|result| {
+        result.map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => std::io::Error::new(
+                e.kind(),
+                format!(
+                    "{e}; pass --cram-reference <path/to/ref.fa> (with a .fai index) \
+                     that contains every reference sequence in the CRAM header"
+                ),
+            ),
+            _ => e,
+        })
+    })
 }
 
 fn resolve_mode(args: &PrepArgs) -> Result<InputMode> {
@@ -1224,10 +1242,9 @@ fn write_sniffed_alignment_prep(
                     )?)
                     .build_from_reader(reader);
                 let header = reader.read_header().with_context(header_ctx)?;
-                crate::require_cram_reference_if_mapped(&header, args.cram_reference.as_deref())?;
                 let query_grouped = crate::is_query_grouped(&header);
                 dispatch_alignment(
-                    reader.records(&header),
+                    cram_records(&mut reader, &header),
                     query_grouped,
                     args.per_record,
                     output,
@@ -1237,10 +1254,9 @@ fn write_sniffed_alignment_prep(
                 let mut reader =
                     crate::open_cram_reader(&args.input, args.cram_reference.as_deref())?;
                 let header = reader.read_header().with_context(header_ctx)?;
-                crate::require_cram_reference_if_mapped(&header, args.cram_reference.as_deref())?;
                 let query_grouped = crate::is_query_grouped(&header);
                 dispatch_alignment(
-                    reader.records(&header),
+                    cram_records(&mut reader, &header),
                     query_grouped,
                     args.per_record,
                     output,
@@ -2041,62 +2057,57 @@ mod tests {
         assert_eq!(result, ">r1\nACGT\n");
     }
 
-    /// Build an indexed FASTA and a CRAM whose header carries `@SQ` entries for
-    /// it, so reading the CRAM requires the reference to decode slices.
-    /// Returns (cram_path, fasta_path).
+    /// Write an indexed FASTA and a CRAM with one mapped record that is compressed against it.
     fn write_mapped_cram_and_fasta(
         dir: &std::path::Path,
     ) -> (std::path::PathBuf, std::path::PathBuf) {
-        use noodles::sam;
-        use noodles::sam::header::record::value::{map::ReferenceSequence, Map};
-        use std::num::NonZeroUsize;
+        use noodles::sam::alignment::io::Write as _;
 
         let fa_path = dir.join("ref.fa");
-        let fai_path = dir.join("ref.fa.fai");
         std::fs::write(&fa_path, b">chr1\nACGT\n").unwrap();
-        std::fs::write(&fai_path, b"chr1\t4\t6\t4\t5\n").unwrap();
+        std::fs::write(dir.join("ref.fa.fai"), b"chr1\t4\t6\t4\t5\n").unwrap();
+
+        let text: &[u8] = b"@SQ\tSN:chr1\tLN:4\nr1\t0\tchr1\t1\t60\t4M\t*\t0\t0\tACGT\tIIII\n";
+        let mut reader = noodles::sam::io::Reader::new(text);
+        let header = reader.read_header().unwrap();
 
         let cram_path = dir.join("in.cram");
-        let mut header = sam::Header::default();
-        let len = NonZeroUsize::new(4).unwrap();
-        header
-            .reference_sequences_mut()
-            .insert(b"chr1".as_ref().into(), Map::<ReferenceSequence>::new(len));
-        let mut w = crate::open_cram_writer(&cram_path, Some(&fa_path)).unwrap();
-        w.write_header(&header).unwrap();
-        w.try_finish(&header).unwrap();
+        let mut writer = crate::open_cram_writer(&cram_path, Some(&fa_path)).unwrap();
+        writer.write_header(&header).unwrap();
+        for record in reader.record_bufs(&header) {
+            writer
+                .write_alignment_record(&header, &record.unwrap())
+                .unwrap();
+        }
+        writer.try_finish(&header).unwrap();
         (cram_path, fa_path)
     }
 
-    /// Regression: a mapped CRAM (with `@SQ` in its header) used to drive
-    /// noodles' decoder past the header without a reference and panic with
-    /// "invalid slice reference sequence name". The fix bails with a clear
-    /// error before any record is read.
     #[test]
-    fn test_run_prep_mapped_cram_without_reference_errors_cleanly() {
+    fn test_run_prep_mapped_cram_requires_reference() {
         let dir = tempfile::TempDir::new().unwrap();
-        let (cram_path, _fa) = write_mapped_cram_and_fasta(dir.path());
+        let (cram_path, fa_path) = write_mapped_cram_and_fasta(dir.path());
         let out_fa = dir.path().join("out.fa");
-        let err = super::run_prep(super::PrepArgs {
-            input: cram_path,
+        let args = |cram_reference| super::PrepArgs {
+            input: cram_path.clone(),
             input2: None,
             per_record: false,
-            output: out_fa,
-            cram_reference: None,
-        })
-        .unwrap_err();
+            output: out_fa.clone(),
+            cram_reference,
+        };
+
+        let err = super::run_prep(args(None)).unwrap_err();
         let msg = format!("{err:#}");
         assert!(msg.contains("--cram-reference"), "got: {msg}");
-        assert!(msg.contains("reference sequences"), "got: {msg}");
+        assert!(msg.contains("missing reference sequence"), "got: {msg}");
+
+        super::run_prep(args(Some(fa_path))).unwrap();
+        assert_eq!(std::fs::read_to_string(&out_fa).unwrap(), ">r1\nACGT\n");
     }
 
-    /// Same regression as above but exercising the pseudo-path branch
-    /// (`/dev/fd/N`); this is the path the user's `samtools view ... | krak prep`
-    /// pipeline takes. Before the fix the pseudo-path branch in
-    /// `write_sniffed_alignment_prep` skipped the reference check and panicked.
     #[cfg(unix)]
     #[test]
-    fn test_run_prep_mapped_cram_pseudo_path_without_reference_errors_cleanly() {
+    fn test_run_prep_mapped_cram_pseudo_path_without_reference_errors() {
         use std::os::fd::AsRawFd;
         let dir = tempfile::TempDir::new().unwrap();
         let (cram_path, _fa) = write_mapped_cram_and_fasta(dir.path());
@@ -2105,17 +2116,49 @@ mod tests {
         let fd = f.as_raw_fd();
         let pseudo = std::path::PathBuf::from(format!("/dev/fd/{fd}"));
 
-        let out_fa = dir.path().join("out.fa");
         let err = super::run_prep(super::PrepArgs {
             input: pseudo,
             input2: None,
             per_record: false,
-            output: out_fa,
+            output: dir.path().join("out.fa"),
             cram_reference: None,
         })
         .unwrap_err();
         let msg = format!("{err:#}");
         assert!(msg.contains("--cram-reference"), "got: {msg}");
+    }
+
+    #[test]
+    fn test_run_prep_self_contained_cram_needs_no_reference() {
+        use std::process::Command;
+
+        if which::which("samtools").is_err() {
+            eprintln!("SKIP: samtools not found; skipping self-contained CRAM test");
+            return;
+        }
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let (cram_path, fa_path) = write_mapped_cram_and_fasta(dir.path());
+        for option in ["embed_ref=1", "no_ref=1"] {
+            let input = dir.path().join("self_contained.cram");
+            let status = Command::new("samtools")
+                .args(["view", "-O", &format!("cram,{option}"), "-T"])
+                .args([&fa_path, std::path::Path::new("-o"), &input, &cram_path])
+                .status()
+                .expect("failed to run samtools view");
+            assert!(status.success(), "samtools view failed");
+
+            let out_fa = dir.path().join("out.fa");
+            super::run_prep(super::PrepArgs {
+                input,
+                input2: None,
+                per_record: false,
+                output: out_fa.clone(),
+                cram_reference: None,
+            })
+            .unwrap_or_else(|e| panic!("{option}: {e:#}"));
+            assert_eq!(std::fs::read_to_string(&out_fa).unwrap(), ">r1\nACGT\n");
+        }
     }
 
     /// Sequences must be uppercased on write so soft-masked / lowercase bases

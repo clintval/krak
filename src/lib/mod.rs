@@ -17,6 +17,11 @@ pub use n2ref::{run_n2ref, N2RefArgs};
 pub use prep::{run_prep, PrepArgs};
 pub use report2tsv::{run_report2tsv, Report2TsvArgs};
 
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+use noodles::fasta::repository;
+
 /// SAM auxiliary tag for the Kraken taxonomic ID: `ti`.
 pub(crate) const TI_TAG: [u8; 2] = *b"ti";
 
@@ -212,16 +217,16 @@ pub(crate) fn is_coordinate_sorted(header: &noodles::sam::Header) -> bool {
         .unwrap_or(false)
 }
 
-/// Build a sibling index (`.bai` for BAM, `.crai` for CRAM) next to a
-/// just-finalized alignment output, if and only if the output is a real
-/// on-disk file in a format that supports indexing and the header is marked
-/// `SO:coordinate`.
+/// Build a sibling index (`.bai` for BAM, or `.csi` if a reference sequence is
+/// too long for BAI; `.crai` for CRAM) next to a just-finalized alignment
+/// output, if and only if the output is a real on-disk file in a format that
+/// supports indexing and the header is marked `SO:coordinate`.
 ///
 /// Skips silently for SAM (no native index format), for stdin/stdout/fd
 /// pseudo-paths, and for non-coordinate-sorted outputs. Emits an `info!` log
 /// before doing the work; the index is built by re-reading the file via
 /// noodles' built-in `bam::fs::index` / `cram::fs::index` and written next to
-/// the output as `<path>.bai` or `<path>.crai` (samtools convention).
+/// the output as `<path>.bai`, `<path>.csi` or `<path>.crai` (samtools convention).
 pub(crate) fn maybe_index_alignment_output(
     path: &std::path::Path,
     header: &noodles::sam::Header,
@@ -241,12 +246,20 @@ pub(crate) fn maybe_index_alignment_output(
 
     match fmt {
         AlignmentFormat::Bam => {
-            let bai_path = sibling_index_path(path, "bai");
-            log::info!("Indexing BAM: {} -> {}", path.display(), bai_path.display());
+            use noodles::bam::Index;
+            log::info!("Indexing BAM: {}", path.display());
             let index = noodles::bam::fs::index(path)
                 .with_context(|| format!("failed to build BAM index for {}", path.display()))?;
-            noodles::bam::bai::fs::write(&bai_path, &index)
-                .with_context(|| format!("failed to write BAM index: {}", bai_path.display()))?;
+            let extension = match &index {
+                Index::Bai(_) => "bai",
+                Index::Csi(_) => "csi",
+            };
+            let index_path = sibling_index_path(path, extension);
+            match &index {
+                Index::Bai(index) => noodles::bam::bai::fs::write(&index_path, index),
+                Index::Csi(index) => noodles::csi::fs::write(&index_path, index),
+            }
+            .with_context(|| format!("failed to write BAM index: {}", index_path.display()))?;
         }
         AlignmentFormat::Cram => {
             let crai_path = sibling_index_path(path, "crai");
@@ -444,6 +457,38 @@ pub fn infer_format(path: &std::path::Path) -> InferredFormat {
     }
 }
 
+/// Keeps each reference sequence in memory so that reads hopping between contigs do not reload it.
+struct ReferenceCache<A> {
+    adapter: A,
+    sequences: Mutex<HashMap<Vec<u8>, repository::Sequence>>,
+}
+
+impl<A> ReferenceCache<A> {
+    fn new(adapter: A) -> Self {
+        Self {
+            adapter,
+            sequences: Mutex::default(),
+        }
+    }
+}
+
+impl<A: repository::Adapter> repository::Adapter for ReferenceCache<A> {
+    fn get(&self, name: &[u8]) -> std::io::Result<Option<repository::Sequence>> {
+        let mut sequences = self
+            .sequences
+            .lock()
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        if let Some(sequence) = sequences.get(name) {
+            return Ok(Some(sequence.clone()));
+        }
+        let sequence = self.adapter.get(name)?;
+        if let Some(sequence) = &sequence {
+            sequences.insert(name.to_vec(), sequence.clone());
+        }
+        Ok(sequence)
+    }
+}
+
 /// Build a FASTA repository from an optionally indexed reference path.
 ///
 /// Pass `Some(ref_path)` to open an indexed FASTA (`.fai` must exist alongside it).
@@ -467,7 +512,7 @@ pub(crate) fn build_fasta_repo(
                     )
                 })
                 .map(FastaIndexedAdapter::new)?;
-            Ok(fasta::Repository::new(adapter))
+            Ok(fasta::Repository::new(ReferenceCache::new(adapter)))
         }
         None => Ok(fasta::Repository::default()),
     }
@@ -479,9 +524,9 @@ pub(crate) fn build_fasta_repo(
 /// an external reference (the common case from `samtools view -T ref.fa -C`).
 /// The reference must have a `.fai` index alongside it.
 ///
-/// Pass `None` for CRAM files with embedded references or when reading tags
-/// only (sequences will decode as N if the file requires an external reference
-/// and none is supplied).
+/// Pass `None` for CRAM files with embedded references or no reference; a slice
+/// that needs an external reference then fails to decode with
+/// [`std::io::ErrorKind::NotFound`].
 pub(crate) fn open_cram_reader(
     path: &std::path::Path,
     reference: Option<&std::path::Path>,
@@ -495,10 +540,7 @@ pub(crate) fn open_cram_reader(
         .with_context(|| format!("failed to open CRAM: {}", path.display()))
 }
 
-/// Bail with a clear error when a CRAM header declares reference sequences
-/// but the caller did not provide `--cram-reference`. Without this, noodles
-/// panics deep inside its slice decoder with "invalid slice reference
-/// sequence name".
+/// Fail before any output exists, since writing mapped CRAM records needs a reference.
 pub(crate) fn require_cram_reference_if_mapped(
     header: &noodles::sam::Header,
     reference: Option<&std::path::Path>,
@@ -507,7 +549,7 @@ pub(crate) fn require_cram_reference_if_mapped(
         anyhow::bail!(
             "CRAM input has reference sequences in its header; \
              pass --cram-reference <path/to/ref.fa> (with a .fai index) \
-             to decode reference-compressed records"
+             to read and write reference-compressed records"
         );
     }
     Ok(())
@@ -611,6 +653,146 @@ mod tests {
         let msg = format!("{:#}", err);
         assert!(msg.contains("failed to open CRAM"));
         assert!(msg.contains("/nonexistent/path/to.cram"));
+    }
+
+    #[test]
+    fn test_reference_cache_loads_each_sequence_once() {
+        use noodles::fasta::repository::{Adapter, Sequence};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        struct CountingAdapter(Arc<AtomicUsize>);
+
+        impl Adapter for CountingAdapter {
+            fn get(&self, name: &[u8]) -> std::io::Result<Option<Sequence>> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Ok(Some(Sequence::from(name)))
+            }
+        }
+
+        let loads = Arc::new(AtomicUsize::new(0));
+        let cache = ReferenceCache::new(CountingAdapter(Arc::clone(&loads)));
+        for name in [b"chr1", b"chr2", b"chr1", b"chr2"] {
+            let sequence = cache.get(name).unwrap().unwrap();
+            assert_eq!(sequence.as_ref(), name);
+        }
+        assert_eq!(loads.load(Ordering::Relaxed), 2);
+    }
+
+    /// Count the `RG` tags on raw CRAM records, because a `RecordBuf` keeps only one of each tag.
+    fn read_group_counts(path: &std::path::Path, reference: &std::path::Path) -> Vec<usize> {
+        use noodles::sam::alignment::{record::data::field::Tag, Record as _};
+
+        let repository = build_fasta_repo(Some(reference)).unwrap();
+        let mut reader = open_cram_reader(path, Some(reference)).unwrap();
+        let header = reader.read_header().unwrap();
+        let mut container = noodles::cram::io::reader::Container::default();
+        let mut counts = Vec::new();
+        while reader.read_container(&mut container).unwrap() > 0 {
+            let compression_header = container.compression_header().unwrap();
+            for slice in container.slices() {
+                let slice = slice.unwrap();
+                let (core, external) = slice.decode_blocks().unwrap();
+                let records = slice
+                    .records(&repository, &header, &compression_header, &core, &external)
+                    .unwrap();
+                for record in &records {
+                    let data = record.data();
+                    let tags = data.iter().map(|field| field.unwrap().0);
+                    counts.push(tags.filter(|tag| *tag == Tag::READ_GROUP).count());
+                }
+            }
+        }
+        counts
+    }
+
+    #[test]
+    fn test_cram_outputs_carry_each_read_group_once() {
+        use noodles::sam::alignment::io::Write as _;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let reference = write_indexed_fasta(dir.path());
+
+        let text: &[u8] = b"@HD\tVN:1.6\tGO:query\n@SQ\tSN:chr1\tLN:4\n@RG\tID:A\n\
+            r1\t0\tchr1\t1\t60\t4M\t*\t0\t0\tANGT\tIIII\tRG:Z:A\n\
+            r2\t4\t*\t0\t0\t*\t*\t0\t0\tACGT\tIIII\tRG:Z:A\n";
+        let input = dir.path().join("in.cram");
+        let mut sam_reader = noodles::sam::io::Reader::new(text);
+        let header = sam_reader.read_header().unwrap();
+        let mut writer = open_cram_writer(&input, Some(&reference)).unwrap();
+        writer.write_header(&header).unwrap();
+        for record in sam_reader.record_bufs(&header) {
+            writer
+                .write_alignment_record(&header, &record.unwrap())
+                .unwrap();
+        }
+        writer.try_finish(&header).unwrap();
+        drop(writer);
+
+        let assignments = dir.path().join("assignments.txt");
+        std::fs::write(
+            &assignments,
+            "C\tr1\t9606\t4\t9606:1\nC\tr2\t1234\t4\t1234:1\n",
+        )
+        .unwrap();
+
+        let annotated = dir.path().join("annotated.cram");
+        run_annotate(AnnotateArgs {
+            input,
+            assignments,
+            output: annotated.clone(),
+            kraken_report: None,
+            kraken_db: None,
+            unordered: false,
+            cram_reference: Some(reference.clone()),
+            threads: 1,
+            compression_level: 5,
+        })
+        .unwrap();
+        assert_eq!(read_group_counts(&annotated, &reference), [1, 1]);
+
+        let reverted = dir.path().join("reverted.cram");
+        run_n2ref(N2RefArgs {
+            input: annotated.clone(),
+            output: reverted.clone(),
+            reference: reference.clone(),
+            qual: None,
+            threads: 1,
+            compression_level: 5,
+        })
+        .unwrap();
+        assert_eq!(read_group_counts(&reverted, &reference), [1, 1]);
+
+        let kept = dir.path().join("kept.cram");
+        let rejects = dir.path().join("rejects.cram");
+        run_filter(FilterArgs {
+            input: annotated,
+            input2: None,
+            output: kept.clone(),
+            output2: None,
+            kraken_report: None,
+            metrics: None,
+            taxon_ids: [9606].into_iter().collect(),
+            rejects: Some(rejects.clone()),
+            rejects2: None,
+            allow_ancestors: false,
+            rescue_max_edit_distance: None,
+            rescue_max_indels: None,
+            rescue_max_indel_length: None,
+            rescue_n_adjustment: None,
+            per_record: false,
+            classifications: None,
+            include_descendants: false,
+            include_unclassified: false,
+            cram_reference: Some(reference.clone()),
+            keep_unannotated: false,
+            unordered: false,
+            threads: 1,
+            compression_level: 5,
+        })
+        .unwrap();
+        assert_eq!(read_group_counts(&kept, &reference), [1]);
+        assert_eq!(read_group_counts(&rejects, &reference), [1]);
     }
 
     #[test]
@@ -1118,6 +1300,24 @@ mod tests {
         assert!(bai.exists(), "expected sibling .bai at {}", bai.display());
         // Sanity: index must be readable.
         noodles::bam::bai::fs::read(&bai).expect("written .bai must be readable");
+    }
+
+    #[test]
+    fn test_maybe_index_alignment_output_writes_csi_for_long_reference() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let p = dir.path().join("coord.bam");
+        let header: noodles::sam::Header =
+            "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr1\tLN:600000000\n"
+                .parse()
+                .unwrap();
+        let mut w = noodles::bam::io::writer::Builder
+            .build_from_path(&p)
+            .unwrap();
+        w.write_header(&header).unwrap();
+        w.try_finish().unwrap();
+        super::maybe_index_alignment_output(&p, &header, super::AlignmentFormat::Bam).unwrap();
+        noodles::csi::fs::read(dir.path().join("coord.bam.csi")).unwrap();
+        assert!(!dir.path().join("coord.bam.bai").exists());
     }
 
     #[test]
