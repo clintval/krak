@@ -92,20 +92,8 @@ pub fn run_n2ref(args: N2RefArgs) -> Result<()> {
             // reads; wire in the same indexed FASTA we use for N-call
             // reversion.
             use noodles::cram;
-            use noodles::fasta;
-            use noodles::fasta::repository::adapters::IndexedReader as FastaIndexedAdapter;
-            let adapter = fasta::io::indexed_reader::Builder::default()
-                .build_from_path(&args.reference)
-                .map(FastaIndexedAdapter::new)
-                .with_context(|| {
-                    format!(
-                        "failed to open indexed (.fai present) FASTA: {}",
-                        args.reference.display()
-                    )
-                })?;
-            let repo = fasta::Repository::new(adapter);
             let reader = cram::io::reader::Builder::default()
-                .set_reference_sequence_repository(repo)
+                .set_reference_sequence_repository(crate::build_fasta_repo(Some(&args.reference))?)
                 .build_from_reader(peek_reader);
             n2ref_cram_with_reader(&args, reader, &mut ref_reader)
         }

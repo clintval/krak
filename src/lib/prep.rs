@@ -171,7 +171,7 @@ fn iter_fasta_auto_from_reader<R: std::io::BufRead + 'static>(
     ) -> anyhow::Result<Option<(String, Vec<u8>)>> {
         let mut def = String::new();
         let mut seq = Vec::new();
-        match reader.read_definition(&mut def)? {
+        match reader.get_mut().read_line(&mut def)? {
             0 => Ok(None),
             _ => {
                 reader.read_sequence(&mut seq)?;
@@ -573,7 +573,7 @@ where
         seq1.clear();
         def2.clear();
         seq2.clear();
-        let n1 = match r1.read_definition(&mut def1) {
+        let n1 = match r1.get_mut().read_line(&mut def1) {
             Ok(n) => n,
             Err(e) => return Some(Err(e.into())),
         };
@@ -582,7 +582,7 @@ where
                 return Some(Err(e.into()));
             }
         }
-        let n2 = match r2.read_definition(&mut def2) {
+        let n2 = match r2.get_mut().read_line(&mut def2) {
             Ok(n) => n,
             Err(e) => return Some(Err(e.into())),
         };
