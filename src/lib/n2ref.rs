@@ -239,9 +239,7 @@ fn write_cram(
     // The loop's error takes precedence.
     let body = process_records(records, header, &mut writer, ref_reader, args.qual);
     crate::finish_after(body, || {
-        writer
-            .try_finish(header)
-            .context("failed to finish CRAM writer")
+        crate::finish_cram_writer(writer, header).context("failed to finish CRAM writer")
     })?;
     Ok(())
 }

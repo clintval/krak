@@ -278,7 +278,7 @@ fn annotate_cram_from_reader<R: std::io::Read>(
         "CRAM",
         output,
         Some(AlignmentFormat::Cram),
-        |mut w, header| w.try_finish(header).context("failed to finish CRAM writer"),
+        |w, header| crate::finish_cram_writer(w, header).context("failed to finish CRAM writer"),
     )
 }
 

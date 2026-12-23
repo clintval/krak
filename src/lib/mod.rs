@@ -578,6 +578,15 @@ pub(crate) fn open_cram_writer(
         .build_from_writer(std::io::BufWriter::new(file)))
 }
 
+/// Write the pending records and the end-of-file container, then flush and close the output.
+pub(crate) fn finish_cram_writer<W: std::io::Write>(
+    mut writer: noodles::cram::io::Writer<W>,
+    header: &noodles::sam::Header,
+) -> std::io::Result<()> {
+    writer.try_finish(header)?;
+    writer.get_mut().flush()
+}
+
 #[cfg(test)]
 pub(crate) fn write_minimal_taxonomy_dmp(db_path: &std::path::Path) {
     let tax_dir = db_path.join("taxonomy");
